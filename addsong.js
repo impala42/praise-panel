@@ -202,6 +202,12 @@
       .filter(Boolean);
     if (sentences.length > 1) return groupIntoChunks(sentences, " ", maxWords);
 
+    const clauses = trimmed
+      .split(/(?<=,)\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (clauses.length > 1) return groupIntoChunks(clauses, " ", maxWords);
+
     // Dernier recours : aucune ligne ni ponctuation exploitable, on tranche
     // simplement par paquets de mots.
     const words = trimmed.match(/\S+/g) || [];
@@ -258,48 +264,167 @@
     return await response.text();
   }
 
-  async function askLLM(prompt) {
-    const response = await fetch("https://api.llm7.io/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: "codestral-latest",
-        messages: [{ role: "user", content: prompt }],
-      }),
-    });
-    if (!response.ok) throw new Error(`Assistant IA : HTTP ${response.status}`);
-    const data = await response.json();
-    return data.choices[0].message.content;
+  /* ---------------------------------------------------------------------- */
+  /* Extraction par IA (appel direct depuis la page, sans clé, sans compte) */
+  /* ---------------------------------------------------------------------- */
+
+  /* Services gratuits essayés dans l'ordre. Ils doivent accepter les appels
+   * anonymes ET autoriser le CORS, faute de quoi la tentative échoue en
+   * silence et on passe à la suivante (puis à l'extraction par règles).
+   * OVHcloud : palier gratuit anonyme, environ 2 requêtes par minute et par IP. */
+  const LLM_ATTEMPTS = [
+    { url: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", model: "Meta-Llama-3_3-70B-Instruct" },
+    { url: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", model: "Mistral-Small-3.2-24B-Instruct-2506" },
+    { url: "https://text.pollinations.ai/openai", model: "openai" },
+  ];
+  const LLM_TIMEOUT_MS = 25000;
+  const LLM_MAX_PAGE_CHARS = 20000;
+
+  async function askLLM(prompt, parse) {
+    const failures = [];
+
+    for (const attempt of LLM_ATTEMPTS) {
+      try {
+        const response = await fetch(attempt.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: attempt.model,
+            temperature: 0,
+            messages: [{ role: "user", content: prompt }],
+          }),
+          signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
+        });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+
+        const data = await response.json();
+        const content = data && data.choices && data.choices[0] && data.choices[0].message
+          ? data.choices[0].message.content
+          : null;
+        if (!content) throw new Error("réponse vide");
+        return parse(content); // une réponse inutilisable fait passer au service suivant
+      } catch (err) {
+        const msg = (attempt.url.split("/")[2]) + " / " + attempt.model + " : " + (err && err.message ? err.message : err);
+        failures.push(msg);
+        console.warn("Assistant IA — échec (" + msg + ")");
+      }
+    }
+    throw new Error("Aucun service d'IA joignable (" + failures.length + " tentatives).");
   }
 
-  /** Récupère une page et en extrait les strophes par IA, découpées si besoin.
-   *  Met à jour `statusEl` (optionnel) au fil des étapes. Lève une erreur
-   *  (avec un message adapté à l'utilisateur) en cas d'échec. Ne modifie pas
-   *  la liste des chants — voir importSongFromUrl pour l'ajout complet. */
-  async function fetchParolesFromUrl(lien, statusEl) {
-    setStatus(statusEl, "Lecture de la page…", "loading");
-    const paroles_brut = await getPageContent(lien);
+  /** Transforme la réponse brute de l'IA en tableau de strophes. */
+  function parseStrophesAnswer(answer) {
+    // Les modèles ajoutent parfois du texte ou des balises ``` autour du JSON :
+    // on isole le premier "{" jusqu'au dernier "}".
+    const first = answer.indexOf("{");
+    const last = answer.lastIndexOf("}");
+    const json = first !== -1 && last > first ? answer.slice(first, last + 1) : answer.trim();
 
-    setStatus(statusEl, "Extraction des paroles…", "loading");
+    let parsed;
+    try {
+      parsed = JSON.parse(json);
+    } catch (e) {
+      throw new Error("réponse non JSON");
+    }
+    const strophes = parsed && Array.isArray(parsed.strophes)
+      ? parsed.strophes.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+    if (strophes.length === 0) throw new Error("aucune strophe dans la réponse");
+    return strophes;
+  }
+
+  /** Demande à l'IA de découper la page en strophes. Renvoie un tableau de
+   *  chaînes, ou lève une erreur si aucun service n'a donné de réponse valable. */
+  async function extractStrophesWithAI(pageText) {
     const prompt =
       'Renvoie un json et seulement un json, sans aucun commentaire. ' +
       'Il contiendra la clé "strophes" associée à une liste où chaque élément ' +
       'est une chaine de caractère qui correspond à une strophe/refrain/pont ' +
-      'du chant présent dans le texte suivant : \n\n' + paroles_brut;
-    const paroles_txt = await askLLM(prompt);
+      'du chant présent dans le texte suivant : \n\n' + pageText.slice(0, LLM_MAX_PAGE_CHARS);
+    return askLLM(prompt, parseStrophesAnswer);
+  }
 
-    const cleaned = paroles_txt.replace(/^```json\s*/, "").replace(/\s*```$/, "").trim();
-    let parsed;
+  /* ---------------------------------------------------------------------- */
+  /* Extraction de repli par règles (si l'IA est injoignable)               */
+  /* ---------------------------------------------------------------------- */
+
+  // Nettoie une ligne de ses restes de markdown (liens, images, titres, gras).
+  function stripMarkdown(line) {
+    return line
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+      .replace(/\[([^\]]*)\]\((?:<[^>]*>|[^)])*\)/g, "$1")
+      .replace(/^#{1,6}\s*/, "")
+      .replace(/^[-*+]\s+/, "")
+      .replace(/[*_]{1,3}([^*_]+)[*_]{1,3}/g, "$1")
+      .replace(/\u00a0/g, " ")
+      .trim();
+  }
+
+  // Étiquettes qui introduisent un bloc de paroles sur JEMAF ("Strophe", "Refrain"…).
+  const LYRIC_LABEL_RE = /^(strophe|couplet|refrain|pont|pr[ée]-?refrain|final|intro|coda|tag|interlude|conclusion|verse|chorus|bridge)\s*\d*\s*:?$/i;
+  // Lignes qui terminent un bloc : crédits, droits, options d'affichage…
+  const LYRIC_END_RE = /^(texte de|texte et musique|paroles et musique|paroles de|musique de|traduction|©|issu du recueil|affichage|multi-colonnes|ajouter à une liste)/i;
+
+  /** Repère les blocs étiquetés (Strophe, Refrain, Pont…) et renvoie leur
+   *  texte, dans l'ordre de la page. Si aucune étiquette n'est trouvée
+   *  (page d'un autre site), retombe sur un découpage par paragraphes. */
+  function parseLyricsFromText(rawText) {
+    const lines = rawText.split(/\r?\n/).map(stripMarkdown);
+    const blocks = [];
+    let current = null; // null = hors d'un bloc de paroles
+
+    for (const line of lines) {
+      if (LYRIC_LABEL_RE.test(line)) {
+        if (current && current.length) blocks.push(current.join("\n"));
+        current = [];
+        continue;
+      }
+      if (current === null) continue;
+      if (LYRIC_END_RE.test(line)) {
+        if (current.length) blocks.push(current.join("\n"));
+        current = null;
+        continue;
+      }
+      if (line) current.push(line);
+    }
+    if (current && current.length) blocks.push(current.join("\n"));
+
+    return blocks.length ? blocks : parseLyricsFallback(lines);
+  }
+
+  /** Solution de repli pour une page sans étiquettes : paragraphes séparés
+   *  par une ligne vide, en écartant ceux qui ressemblent à du menu ou à des
+   *  mentions légales. Résultat approximatif, corrigeable via « Modifier ». */
+  function parseLyricsFallback(lines) {
+    const blocks = [];
+    let cur = [];
+    const flush = () => { if (cur.length) blocks.push(cur.join("\n")); cur = []; };
+    lines.forEach((line) => (line ? cur.push(line) : flush()));
+    flush();
+
+    return blocks.filter((b) => {
+      const words = wordCount(b);
+      return words >= 3 && words <= 80 && !/https?:|©|cookie/i.test(b);
+    });
+  }
+
+  /** Récupère une page (via Jina Reader), en extrait les strophes puis les
+   *  découpe si besoin. L'IA est essayée en premier ; si aucun service n'est
+   *  joignable, on bascule en silence sur l'extraction par règles. Met à jour
+   *  `statusEl` (optionnel). Lève une erreur en cas d'échec complet. */
+  async function fetchParolesFromUrl(lien, statusEl) {
+    setStatus(statusEl, "Lecture de la page…", "loading");
+    const texte = await getPageContent(lien);
+
+    setStatus(statusEl, "Extraction des paroles…", "loading");
+    let strophes = null;
     try {
-      parsed = JSON.parse(cleaned);
-    } catch (parseErr) {
-      throw new Error("Réponse inattendue de l'assistant IA.");
+      strophes = await extractStrophesWithAI(texte);
+    } catch (err) {
+      console.warn("IA indisponible, extraction par règles à la place :", err);
     }
-
-    const strophes = parsed && parsed.strophes;
-    if (!Array.isArray(strophes) || strophes.length === 0) {
-      throw new Error("Aucune parole détectée sur cette page.");
-    }
+    if (!strophes || strophes.length === 0) strophes = parseLyricsFromText(texte);
+    if (strophes.length === 0) throw new Error("Aucune parole détectée sur cette page.");
 
     // Les strophes de plus de 20 mots sont réparties sur plusieurs diapositives :
     // en priorité sur les retours à la ligne, puis sur la ponctuation, puis par mots.
